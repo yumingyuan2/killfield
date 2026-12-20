@@ -1,0 +1,23 @@
+{
+  "format": "killfield-tas-chunked-bin-v1",
+  "source": "kfnet.bin",
+  "size": 116345944,
+  "partSize": 67108864,
+  "sha256": "2c2fe18260c170afda01ebe566146e47538f00696b212f50c0638d2826771936",
+  "parts": [
+    "kfnet.bin.part000",
+    "kfnet.bin.part001"
+  ],
+  "partInfo": [
+    {
+      "name": "kfnet.bin.part000",
+      "bytes": 67108864,
+      "sha256": "900428bce8217149883abef3b3ba41bce6b46d26876074d0fd999f3943adf9a2"
+    },
+    {
+      "name": "kfnet.bin.part001",
+      "bytes": 49237080,
+      "sha256": "60dbd0e9069fe61057825b4f4a272d81fdeb67e877098807277e07725d792f96"
+    }
+  ]
+}
