@@ -6,6 +6,10 @@ __pycache__/
 .DS_Store
 *.wasm
 !viewer/kf_engine.wasm
+!viewer/kf_infinity.wasm
+!viewer/assets/infinity_g2_tree.wasm
+viewer/infinity-live.json
+viewer/infinity-live.json.*.tmp
 .venv/
 experiments/probe_oar/*.f32
 experiments/probe_oar/*.u8

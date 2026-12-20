@@ -12,19 +12,17 @@
  * a JS `Game`/tank object now cross the wasm FFI instead (see the doc
  * comments on src/input.js and the tuning-push helper below).
  *
- * Two modes only:
- *   - Watch: either seat is Laika, Hybrid, or Killfield (the MPC planner),
- *     picked independently per seat. Laika and Killfield are driven inside
- *     `kf_step` with no per-frame JS involvement; a Hybrid seat is driven
- *     from here — see `driveHybridSeats()` — by running the exported policy
- *     (src/hybrid.js) against the observation `kf_hybrid_observation` builds,
- *     then handing the chosen action back with `kf_set_hybrid_action`.
- *   - Play: you against Killfield, fixed. The four controls here are the only
- *     tuning surface this page exposes; Killfield's own search parameters and
- *     ray count (512, always) are not user-facing.
+ * Watch and Play support internal controllers, JS policies, and Infinity's
+ * simultaneous search. Replay plays recorded actions. Ranked tracks retain
+ * their original engine and signatures across all three modes.
  */
 
 import * as C from "./src/constants.js";
+import { InfinityUI, registerInfinity, parseExhibition, openExhibition, playExhibition } from "./src/infinity-view.js";
+import { InfinityGuide, GUIDE_ID } from "./src/infinity-guide.js";
+import { InfinityG2, G2_ID } from "./src/infinity-g2.js";
+import { watchBuild } from "./src/infinity-live.js";
+import { FORMAT as EXHIBITION_FORMAT, decide as policyAction } from "./src/infinity-match.js";
 import { STRINGS, loadLang, saveLang } from "./src/i18n.js?v=9992aa11";
 import { Keyboard, TouchControls } from "./src/input.js?v=d3008c00";
 import {
@@ -51,7 +49,6 @@ import {
   RANKED_DELAY_FRAMES,
   RANKED_OPENING_DELAY_SECONDS,
   SessionRecorder,
-  readObservation,
 } from "./src/ranked.js?v=replay-fast-seek";
 import {
   buildStamps, buildSubmission, openSubmissionIssue, submitToGateway,
@@ -60,7 +57,7 @@ import {
 const STEP_MS = 1000 / C.FPS; // 40 ms
 const MAX_CATCHUP_MS = 250;
 const REPLAY_JUMP_SECONDS = 15;
-const REPLAY_SPEEDS = [1, 2, 4];
+const REPLAY_SPEEDS = [1, 2, 4, 0.25, 0.5];
 // A recorded replay has no live input to jar, unlike Play/Watch, so it can
 // afford to actually land several frames in one paint at faster-than-1x
 // speed instead of dropping the overdue ones (see simulationBudget's
@@ -103,12 +100,43 @@ const ROLE_COLORS = {
 };
 const CONTROLLER_NAMES = {
   killfield: "Killfield", laika: "Laika", hybrid: "Hybrid",
-  anchor_v3: "Anchor V3", hybrid_night2: "Hybrid Night2",
+  anchor_v3: "Anchor V3", hybrid_night2: "Hybrid Night2", infinity: "Infinity",
+  infinity_guide: "Infinity G1",
+  infinity_g2: "Infinity G2",
+  challenge_u38: "KataRun2 u38",
 };
 const CASUAL_MODEL_ASSETS = {
   anchor_v3: ["assets/anchor_v3.json?v=cda5955b", "assets/anchor_v3.bin?v=15d9e089"],
   hybrid_night2: ["assets/hybrid_night2.json?v=b2c1a379", "assets/hybrid_night2.bin?v=de3b1d7e"],
+  // Experimental PPO league checkpoint, exported from outputs/challenge/kata-run2.
+  challenge_u38: ["assets/challenge_u38.json", "assets/challenge_u38.bin"],
 };
+
+function isInfinity(controller) {
+  return controller === "infinity" || controller === "infinity_guide" || controller === "infinity_g2";
+}
+function isCasualOnly(controller) {
+  return isInfinity(controller) || Object.hasOwn(CASUAL_MODEL_ASSETS, controller);
+}
+
+// Adds a controller that is backed by a HybridPolicy manifest, just like
+// Anchor V3 / Hybrid Night2. It stays disabled until its weights finish loading.
+function registerCasualController(selects, controller, label) {
+  for (const select of selects) {
+    if ([...select.options].some((o) => o.value === controller)) continue;
+    const option = new Option(label, controller);
+    option.disabled = true;
+    select.appendChild(option);
+    const button = document.createElement("button");
+    button.type = "button";
+    button.dataset.value = controller;
+    button.setAttribute("role", "option");
+    button.setAttribute("aria-selected", "false");
+    button.disabled = true;
+    button.textContent = label;
+    select.parentElement.querySelector(".controller-menu").appendChild(button);
+  }
+}
 
 /** Which role (red/black) each tank plays this mode. Watch: seat 0 (Left) is
  *  always red, seat 1 (Right) always black. Play: the human is red (the
@@ -116,6 +144,7 @@ const CASUAL_MODEL_ASSETS = {
  *  the original Killfield-is-black convention regardless of which of the
  *  three controllers is standing in for it. */
 function roleForSeat(seat) {
+  if (mode === "replay" && replayPlayback?.record.exhibition) return seat === 0 ? "red" : "black";
   if (mode === "play" || mode === "replay") return seat === 1 ? "red" : "black";
   return seat === 0 ? "red" : "black";
 }
@@ -372,6 +401,8 @@ let touchFirePressed = false;
 let immediateFirePressed = false;
 
 let wasm = null;
+let rankedEngine, infinityEngine, infinityUI, infinityGuide, infinityG2;
+let pendingPolicies = null;
 let hybridPolicy = null;
 const casualPolicies = new Map();
 let scratchPtr = null;
@@ -485,10 +516,10 @@ function renderBuffer() {
   return renderBufferFor(handle);
 }
 
-function renderBufferFor(targetHandle) {
-  const ptr = wasm.kf_render_ptr(targetHandle);
-  const len = wasm.kf_render_len(targetHandle);
-  return new Float32Array(wasm.memory.buffer, ptr, len);
+function renderBufferFor(targetHandle, engine = wasm) {
+  const ptr = engine.kf_render_ptr(targetHandle);
+  const len = engine.kf_render_len(targetHandle);
+  return new Float32Array(engine.memory.buffer, ptr, len);
 }
 
 function captureRenderState(buf) {
@@ -620,6 +651,7 @@ function draw(buf, colors, previous, alpha, localPlayer = null, target = rendere
   }
   ctx.stroke();
 
+  if (target === renderer) infinityUI?.draw(ctx, ox, oy);
   const tankBase = p;
   p += nTanks * 6;
   const bulletBase = p;
@@ -886,6 +918,7 @@ function initialiseThemedPickers() {
 
 function applyLanguage() {
   const s = t();
+  infinityUI?.translate(lang);
   document.documentElement.lang = s.htmlLang;
   langToggle.textContent = s.langToggleLabel;
   langToggle.setAttribute("aria-label", s.langToggleAria);
@@ -998,6 +1031,11 @@ let streak = loadStreak();
 
 function controllerForSeat(seat) {
   if (mode === "replay") {
+    if (replayPlayback?.record.exhibition) {
+      if (seat !== replayPlayback.record.seat) return replayPlayback.record.opponent;
+      if (replayPlayback.record.version === G2_ID) return "infinity_g2";
+      return replayPlayback.record.version === GUIDE_ID ? "infinity_guide" : "infinity";
+    }
     return seat === HUMAN_SEAT ? "human" : (replayPlayback?.record.opponent ?? "hybrid");
   }
   return mode === "play" ? (seat === 1 ? "human" : playOpponentSelect.value) : seatController[seat];
@@ -1013,7 +1051,7 @@ function activeTankColors() {
 
 function seatDisplayName(seat) {
   const c = controllerForSeat(seat);
-  if (mode === "replay" && seat === HUMAN_SEAT) return replayPlayback?.record.name || t().nameYou;
+  if (mode === "replay" && c === "human") return replayPlayback?.record.name || t().nameYou;
   return c === "human" ? t().nameYou : CONTROLLER_NAMES[c];
 }
 
@@ -1159,8 +1197,12 @@ async function savePreparedReplayVideo(event) {
   }
 }
 
-function createReplayExportSimulation() {
-  const { record } = replayPlayback;
+function createReplayExportSimulation({ record, session }) {
+  if (record.exhibition) {
+    return { wasm: infinityEngine, handle: openExhibition(infinityEngine, record),
+      session, frameIndex: 0, eventIndex: 0, exhibition: true };
+  }
+  const wasm = rankedEngine;
   const exportHandle = wasm.kf_new(record.seed, record.opponent === "laika" ? 1 : 0);
   const driver = new OpponentDriver({
     opponent: record.opponent,
@@ -1169,12 +1211,16 @@ function createReplayExportSimulation() {
     policy: hybridPolicy,
   });
   driver.attach(wasm, exportHandle);
-  return { handle: exportHandle, driver, frameIndex: 0, eventIndex: 0 };
+  return { wasm, session, handle: exportHandle, driver, frameIndex: 0, eventIndex: 0 };
 }
 
 function stepReplayExportSimulation(simulation) {
-  const { session } = replayPlayback;
+  const { wasm, session } = simulation;
   const index = simulation.frameIndex;
+  if (simulation.exhibition) {
+    simulation.frameIndex++;
+    return { flags: playExhibition(wasm, simulation.handle, session.frames[index]), immediateFires: 0 };
+  }
   let immediateFires = 0;
   while (simulation.eventIndex < session.events.length
       && session.events[simulation.eventIndex].frame === index) {
@@ -1199,6 +1245,10 @@ function stepReplayExportSimulation(simulation) {
 
 async function exportReplayVideo() {
   if (!replayPlayback || replayExportJob) return;
+  const source = replayPlayback;
+  const colors = activeTankColors();
+  const names = [seatDisplayName(0), seatDisplayName(1)];
+  const totalFrames = source.session.frames.length;
   const presetKey = replayExportPreset.value;
   const preset = EXPORT_PRESETS[presetKey] || EXPORT_PRESETS.recommended;
   const job = { canceled: false };
@@ -1211,8 +1261,8 @@ async function exportReplayVideo() {
   let destination = null;
   try {
     const video = await import("./src/video-export.js?v=3bf492a9");
-    const filename = video.safeVideoFilename(replayPlayback.record.name);
-    const expectedBytes = durationForReplay() * (preset.bitrate + video.AUDIO_BITRATE) / 8;
+    const filename = video.safeVideoFilename(source.record.name);
+    const expectedBytes = totalFrames / C.FPS * (preset.bitrate + video.AUDIO_BITRATE) / 8;
     destination = await video.chooseVideoDestination(filename, expectedBytes);
     if (!(await video.supportsVideoPreset(preset, true))) {
       if (destination.stream) await destination.stream.close();
@@ -1223,10 +1273,7 @@ async function exportReplayVideo() {
     const target = new ExportRenderer(preset.width, preset.height);
     const soundBank = await video.loadReplaySoundBank();
     writer = await video.createVideoWriter(target.canvas, preset, destination, { withAudio: true });
-    simulation = createReplayExportSimulation();
-    const colors = activeTankColors();
-    const names = [seatDisplayName(0), seatDisplayName(1)];
-    const totalFrames = replayPlayback.session.frames.length;
+    simulation = createReplayExportSimulation(source);
     const duration = totalFrames / C.FPS;
     const outputFrames = Math.ceil(duration * preset.fps);
     const totalAudioSamples = Math.round(duration * video.AUDIO_SAMPLE_RATE);
@@ -1237,9 +1284,9 @@ async function exportReplayVideo() {
 
     for (let simulationIndex = 0; simulationIndex < totalFrames; simulationIndex += 1) {
       if (job.canceled) break;
-      const previous = captureRenderState(renderBufferFor(simulation.handle));
+      const previous = captureRenderState(renderBufferFor(simulation.handle, simulation.wasm));
       const stepResult = stepReplayExportSimulation(simulation);
-      const current = renderBufferFor(simulation.handle);
+      const current = renderBufferFor(simulation.handle, simulation.wasm);
       const intervalStart = simulationIndex / C.FPS;
       const intervalEnd = (simulationIndex + 1) / C.FPS;
       for (let count = 0; count < stepResult.immediateFires; count += 1) {
@@ -1308,28 +1355,42 @@ async function exportReplayVideo() {
       }
     }
   } finally {
-    if (simulation) wasm.kf_free(simulation.handle);
+    if (simulation) simulation.wasm.kf_free(simulation.handle);
     if (replayExportJob === job) replayExportJob = null;
     setReplayExportBusy(false);
   }
 }
 
-function durationForReplay() {
-  return (replayPlayback?.session.frames.length ?? 0) / C.FPS;
+// Keep the existing ranked binary and its replay signatures unchanged.
+// Handles and memory views belong to the instance that created them.
+function selectEngine(withInfinity) {
+  infinityUI.clear();
+  pendingPolicies = null;
+  if (handle !== null) wasm.kf_free(handle);
+  handle = null;
+  wasm = withInfinity ? infinityEngine : rankedEngine;
+  scratchPtr = wasm.kf_scratch_ptr();
+  accumulator = 0;
 }
 
 function resetReplayEngine() {
   if (!replayPlayback || wasm === null) return;
-  if (handle !== null) wasm.kf_free(handle);
   const { record } = replayPlayback;
-  handle = wasm.kf_new(record.seed, record.opponent === "laika" ? 1 : 0);
-  opponentDriver = new OpponentDriver({
-    opponent: record.opponent,
-    delayFrames: record.delayFrames,
-    openingDelayFrames: Math.round(record.openingDelaySeconds * C.FPS),
-    policy: hybridPolicy,
-  });
-  opponentDriver.attach(wasm, handle);
+  selectEngine(record.exhibition);
+  if (record.exhibition) {
+    handle = openExhibition(wasm, record);
+    opponentDriver = null;
+    infinityUI.replay(record);
+  } else {
+    handle = wasm.kf_new(record.seed, record.opponent === "laika" ? 1 : 0);
+    opponentDriver = new OpponentDriver({
+      opponent: record.opponent,
+      delayFrames: record.delayFrames,
+      openingDelayFrames: Math.round(record.openingDelaySeconds * C.FPS),
+      policy: hybridPolicy,
+    });
+    opponentDriver.attach(wasm, handle);
+  }
   hybridSeats = [];
   replayPlayback.frameIndex = 0;
   replayPlayback.eventIndex = 0;
@@ -1352,6 +1413,30 @@ function stepReplayFrame(withSound = true) {
   }
   const { session } = replayPlayback;
   const index = replayPlayback.frameIndex;
+  let flags;
+  if (replayPlayback.record.exhibition) {
+    infinityUI.show(handle, replayPlayback.record.diagnostics[index]);
+    flags = playExhibition(wasm, handle, session.frames[index]);
+  } else {
+    flags = stepRankedReplay(session, index, withSound);
+  }
+  roundFrames += 1;
+  if (withSound) playSoundsForFlags(flags);
+  const buf = renderBuffer();
+  currentRound = buf[9];
+  frozen = buf[14] > 0.5;
+  if (flags & 1) roundFrames = 0;
+  if (flags & 64) applyRoundEnd(buf[15]);
+  replayPlayback.frameIndex += 1;
+  syncReplayProgress();
+  if (replayPlayback.frameIndex >= session.frames.length) {
+    paused = true;
+    syncPauseButton();
+  }
+  return true;
+}
+
+function stepRankedReplay(session, index, withSound) {
   while (replayPlayback.eventIndex < session.events.length
       && session.events[replayPlayback.eventIndex].frame === index) {
     const fired = wasm.kf_set_fire_immediate(
@@ -1371,22 +1456,9 @@ function stepReplayFrame(withSound = true) {
     if (recorded.action === NO_ACTION) throw new Error("Replay is missing an opponent action");
     opponentDriver.apply(wasm, handle, recorded.action);
   }
-  roundFrames += 1;
   const flags = wasm.kf_step(handle);
   opponentDriver.afterStep(wasm, handle, flags);
-  if (withSound) playSoundsForFlags(flags);
-  const buf = renderBuffer();
-  currentRound = buf[9];
-  frozen = buf[14] > 0.5;
-  if (flags & 1) roundFrames = 0;
-  if (flags & 64) applyRoundEnd(buf[15]);
-  replayPlayback.frameIndex += 1;
-  syncReplayProgress();
-  if (replayPlayback.frameIndex >= session.frames.length) {
-    paused = true;
-    syncPauseButton();
-  }
-  return true;
+  return flags;
 }
 
 async function seekReplay(target, { resumeIfPlaying = false } = {}) {
@@ -1427,7 +1499,10 @@ function jumpReplay(deltaSeconds) {
 async function loadReplayRecord(value) {
   try {
     const text = typeof value === "string" ? value : JSON.stringify(value);
-    const loaded = await parseReplayFile(text, binaryStamps);
+    const json = typeof value === "string" ? JSON.parse(text) : value;
+    const loaded = json?.format === EXHIBITION_FORMAT && infinityEngine
+      ? parseExhibition(json) : await parseReplayFile(text, binaryStamps);
+    if (json?.format !== EXHIBITION_FORMAT) loaded.record.exhibition = false;
     replayPlayback = { ...loaded, frameIndex: 0, eventIndex: 0 };
     clearReplayExportDownload();
     paused = false;
@@ -1473,7 +1548,8 @@ async function loadBoardReplay(trackHash) {
 function newGame({ ranked: startRanked = false } = {}) {
   closeRankedSession();
   const seed = (Math.random() * 0xffffffff) >>> 0;
-  if (handle !== null) wasm.kf_free(handle);
+  const controllers = mode === "play" ? [playOpponentSelect.value, "human"] : controllerSelects.map(s => s.value);
+  selectEngine(controllers.some(isInfinity));
 
   syncPlayOpponentControls();
   opponentDriver = null;
@@ -1527,6 +1603,8 @@ function newGame({ ranked: startRanked = false } = {}) {
   // unconditionally inside kf_step — so both delay controls are hidden for
   // that choice (see syncPlayOpponentControls).
   if (startRanked) beginRankedSession(seed);
+  infinityUI.attach([0, 1].filter(i => isInfinity(controllers[i])), mode, startInfinityClock,
+    controllers.map(c => c === "infinity_g2" ? infinityG2 : c === "infinity_guide" ? infinityGuide : null));
 }
 
 /** Start recording from a fresh handle. The seed is the one the session must
@@ -1575,7 +1653,7 @@ function syncRankedUI() {
   const set = (node, key, value) => { if (node[key] !== value) node[key] = value; };
   const eligible = rankedResult !== null && rankedResult.stats.wins >= MIN_SUBMITTABLE_WINS;
   const opponent = playOpponentSelect.value;
-  const casualOnly = Object.hasOwn(CASUAL_MODEL_ASSETS, opponent);
+  const casualOnly = isCasualOnly(opponent) || !hybridPolicy;
   set(rankedRow, "hidden", mode !== "play");
   set(rankedStartButton, "textContent", ranked ? s.rankedStop : s.rankedStart);
   rankedStartButton.disabled = rankedSubmitting || casualOnly;
@@ -1802,7 +1880,7 @@ async function watchRankedReplay() {
  *  pause, and the turn-rate assist off. Anything that would make the opponent
  *  easier is reset here rather than merely rejected later. */
 function startRankedSession() {
-  if (Object.hasOwn(CASUAL_MODEL_ASSETS, playOpponentSelect.value)) return;
+  if (isCasualOnly(playOpponentSelect.value) || !hybridPolicy) return;
   if (mode !== "play") setMode("play");
   reactionDelayFrames = RANKED_DELAY_FRAMES;
   reactionDelaySelect.value = String(RANKED_DELAY_FRAMES);
@@ -1849,6 +1927,7 @@ function setMode(next) {
   if (next === "replay") {
     paused = replayPlayback === null;
     if (replayPlayback) resetReplayEngine();
+    else infinityUI.clear();
     syncPauseButton();
     syncReplayProgress();
   } else {
@@ -1901,19 +1980,41 @@ function updateScoreboard() {
  * the opening pause; Watch mode has neither, and can drive both seats straight
  * from the policy.
  */
+function planPolicies() {
+  return hybridSeats.map(seat => [seat, policyAction(wasm, handle, seat, policyForController(seatController[seat]))]);
+}
+
 function driveHybridSeats() {
-  if (hybridPolicy === null) return null;
   if (mode === "play") {
     const decision = opponentDriver ? opponentDriver.decide(wasm, handle) : null;
     if (decision) opponentDriver.apply(wasm, handle, decision.action);
     return decision;
   }
-  for (const seat of hybridSeats) {
-    const policy = policyForController(seatController[seat]);
-    const { observation, mask, dodge } = readObservation(wasm, handle, seat);
-    wasm.kf_set_hybrid_action(handle, seat, policy.act(observation, mask, dodge));
-  }
+  for (const [seat, action] of pendingPolicies ?? planPolicies()) wasm.kf_set_hybrid_action(handle, seat, action);
+  pendingPolicies = null;
   return null;
+}
+
+// Both seats plan against the same pre-input state. The first result cannot
+// be observed by the second, and rendering does not drive this 25 Hz clock.
+function startInfinityClock(single = false) {
+  if (!infinityUI.ready || !infinityUI.active || (paused && !single)) return;
+  infinityUI.timer.start(due => {
+    infinityUI.begin(handle, due, opponentDriver?.pause);
+    pendingPolicies = planPolicies();
+  }, () => {
+    previousRenderState = captureRenderState(renderBuffer());
+    tick();
+    return !single && !paused;
+  });
+}
+
+function singleStep() {
+  if (mode === "play" || replaySeeking) return;
+  paused = true;
+  syncPauseButton();
+  if (mode === "replay") stepReplayFrame();
+  else startInfinityClock(true);
 }
 
 function tick() {
@@ -1944,6 +2045,7 @@ function tick() {
     }
   }
   const decision = driveHybridSeats();
+  if (infinityUI.active) infinityUI.apply(handle, opponentDriver?.delayFrames, opponentDriver?.pause);
   if (ranked && humanInput) {
     ranked.recorder.frame(humanInput, decision ? decision.action : null);
   }
@@ -1954,7 +2056,10 @@ function tick() {
   const buf = renderBuffer();
   currentRound = buf[9];
   frozen = buf[14] > 0.5;
-  if (flags & 1) roundFrames = 0; // new_round
+  if (flags & 1) {
+    roundFrames = 0;
+    infinityUI.resetRound();
+  }
   if (flags & 64) applyRoundEnd(buf[15]); // round_end
   // The verifier refuses longer tracks. Close at the same boundary in the
   // browser so an unusually long qualifying session is not offered for upload
@@ -2006,6 +2111,9 @@ function syncImmediateHumanFire() {
   if (ranked) ranked.recorder.fireEdge(pressed);
   if (wasm.kf_set_fire_immediate(handle, human, pressed ? 1 : 0)) {
     sounds.playEvent(["fire"]);
+    if (infinityUI.active && infinityUI.ready) {
+      infinityUI.begin(handle, infinityUI.timer.due, opponentDriver?.pause);
+    }
   }
 }
 
@@ -2019,6 +2127,8 @@ function frame(now) {
   if (paused) {
     // Don't let the gap pile up while paused, or unpausing would fast-forward.
     accumulator = 0;
+  } else if (infinityUI.active) {
+    accumulator = infinityUI.ready ? infinityUI.timer.alpha() * STEP_MS : 0;
   } else {
     for (let i = 0; i < budget.steps; i++) {
       previousRenderState = captureRenderState(renderBuffer());
@@ -2046,6 +2156,10 @@ function frame(now) {
 function togglePause() {
   if (mode === "replay" && (!replayPlayback || replaySeeking)) return;
   paused = !paused;
+  if (infinityUI.active) {
+    if (paused) infinityUI.timer.stop();
+    else startInfinityClock();
+  }
   syncPauseButton();
   updateScoreboard();
 }
@@ -2164,20 +2278,73 @@ function toggleLanguage() {
 // -------------------------------------------------------------------- boot
 
 async function boot() {
-  const [wasmBytes, hybrid] = await Promise.all([
+  const query = new URLSearchParams(location.search);
+  const pure = query.get("pure") === "1";
+  if (["zh","en"].includes(query.get("lang"))) lang = query.get("lang");
+  let nativeAvailable = false, desktopHost = false;
+  const [wasmBytes, hybrid, module] = await Promise.all([
     fetch("kf_engine.wasm?v=7aea2a29").then((res) => res.arrayBuffer()),
-    HybridPolicy.load("assets/hybrid.json?v=05e69111", "assets/hybrid.bin?v=96d48cdf"),
+    pure ? null : HybridPolicy.load("assets/hybrid.json?v=05e69111", "assets/hybrid.bin?v=96d48cdf")
+      .catch(error => { console.warn("Hybrid unavailable", error); return null; }),
+    fetch("kf_infinity.wasm", {cache:"no-cache"})
+      .then(r => {
+        nativeAvailable = r.headers.get("X-Infinity-Native") === "1";
+        desktopHost = r.headers.has("X-Infinity-Native") && ["127.0.0.1","localhost"].includes(location.hostname);
+        return r.arrayBuffer();
+      }).then(data => WebAssembly.compile(data))
+      .catch(error => { console.warn("Infinity unavailable", error); return null; }),
   ]);
   // Hashed before instantiation so a record names the exact binaries it is
   // reproducible against, rather than a version string someone could bump.
-  binaryStamps = await buildStamps(new Uint8Array(wasmBytes), hybrid.weights);
+  if (hybrid) binaryStamps = await buildStamps(new Uint8Array(wasmBytes), hybrid.weights);
   const wasmResult = await WebAssembly.instantiate(wasmBytes, {});
-  wasm = wasmResult.instance.exports;
+  wasm = rankedEngine = wasmResult.instance.exports;
+  infinityEngine = module ? new WebAssembly.Instance(module, {}).exports : null;
+  infinityUI = new InfinityUI(module, infinityEngine, {
+    restart: () => newGame(), step: singleStep, refresh: () => infinityUI.refresh(handle),
+    adaptive: query.get("fixed") !== "1",
+  });
+  infinityUI.configureNative(nativeAvailable, query.get("engine") === "native");
   hybridPolicy = hybrid;
   scratchPtr = wasm.kf_scratch_ptr();
   if (wasm.kf_hybrid_schema_version() !== 24 || wasm.kf_hybrid_observation_len() !== HYBRID_OBS_DIM + HYBRID_BULLET_SLOTS) {
     throw new Error("Hybrid observation layout mismatch between engine and viewer");
   }
+  const selects = [...controllerSelects, playOpponentSelect];
+  registerInfinity(selects, !!module);
+  registerInfinity(selects, false, "infinity_guide", CONTROLLER_NAMES.infinity_guide);
+  registerInfinity(selects, false, "infinity_g2", CONTROLLER_NAMES.infinity_g2);
+  registerCasualController(selects, "challenge_u38", "KataRun2 u38");
+  if (!hybrid) {
+    document.querySelectorAll('button[data-value="hybrid"], option[value="hybrid"]')
+      .forEach(option => { option.disabled = true; });
+    for (const s of selects) if (s.value === "hybrid") s.value = module ? "infinity" : "killfield";
+  }
+  const requested = ["left", "right", "opponent"].map(key => query.get(key));
+  const optional = new Map();
+  if (!pure && module) {
+    optional.set("infinity_g2", InfinityG2.load().then(guide => {
+      infinityG2 = guide;
+      document.querySelectorAll('button[data-value="infinity_g2"], option[value="infinity_g2"]')
+        .forEach(option => { option.disabled = false; });
+    }).catch(error => console.warn("Infinity G2 unavailable", error)));
+    optional.set("infinity_guide", InfinityGuide.load().then(guide => {
+      infinityGuide = guide;
+      document.querySelectorAll('button[data-value="infinity_guide"], option[value="infinity_guide"]')
+        .forEach(option => { option.disabled = false; });
+    }).catch(error => console.warn("Infinity G1 unavailable", error)));
+  }
+  if (!pure) for (const [controller, [manifest, weights]] of Object.entries(CASUAL_MODEL_ASSETS)) {
+    optional.set(controller, HybridPolicy.load(manifest, weights).then(policy => {
+      casualPolicies.set(controller, policy);
+      document.querySelectorAll(`button[data-value="${controller}"], option[value="${controller}"]`)
+        .forEach(option => { option.disabled = false; });
+    }).catch(error => console.warn(`${CONTROLLER_NAMES[controller]} unavailable`, error)));
+  }
+  await Promise.all(requested.map(name => optional.get(name)));
+  selects.forEach((s, i) => {
+    if ([...s.options].some(o => o.value === requested[i] && !o.disabled)) s.value = requested[i];
+  });
   initialiseThemedPickers();
   buildPadTuneControls();
 
@@ -2374,22 +2541,105 @@ async function boot() {
     get handle() { return handle; },
     get policy() { return hybridPolicy; },
     get ranked() { return ranked ?? rankedResult; },
+    get infinity() { return infinityUI; },
   };
 
-  setMode("watch");
-  const boardReplay = new URLSearchParams(location.search).get("replay");
+  setMode(query.has("opponent") ? "play" : "watch");
+  if (desktopHost && !query.has("arena") && query.get("live") !== "0") {
+    if (query.get("vision") === "1") document.getElementById("infinity-vision").click();
+    const update = document.getElementById("infinity-update");
+    const protectedSession = () => ranked || rankedResult || rankedSubmitting || replayExportJob || replayExportDownloadUrl;
+    // Keep manual F5 and automatic reloads on the same controller pair.
+    const remember = () => {
+      if (mode === "replay" || protectedSession()) return;
+      const url = new URL(location.href);
+      const q = url.searchParams;
+      q.delete("exhibition");
+      q.delete("replay");
+      if (mode === "play") q.set("opponent", playOpponentSelect.value);
+      else q.delete("opponent");
+      q.set("left", controllerSelects[0].value);
+      q.set("right", controllerSelects[1].value);
+      q.set("lang", lang);
+      q.set("engine", infinityUI.engine.value);
+      if (infinityUI.vision) q.set("vision", "1");
+      else q.delete("vision");
+      history.replaceState(history.state, "", url);
+    };
+    for (const select of [...selects, infinityUI.engine]) select.addEventListener("change", remember);
+    for (const button of [watchButton, playButton, document.getElementById("infinity-vision")]) {
+      button.addEventListener("click", remember);
+    }
+    watchBuild({
+      state: () => {
+        if (protectedSession()) { update.hidden = true; return "hold"; }
+        return mode === "watch" && !paused ? "auto" : "manual";
+      },
+      refresh() {
+        if (protectedSession()) return;
+        // Reload the whole module graph including worker scripts and Wasm.
+        // A new build starts a fresh score so versions never share a tally.
+        remember();
+        location.reload();
+      },
+      notify(refresh) {
+        update.textContent = lang === "zh" ? "新版已就绪 · 刷新" : "Update ready · Reload";
+        update.onclick = refresh;
+        update.hidden = false;
+      },
+    });
+  }
+  if (query.get("arena") === "1" && module) {
+    // Exposed only on the test URL. The arena still paints every frame
+    // through the Watch renderer, while playTimedGame owns kf_step.
+    paused = true;
+    infinityUI.clear();
+    const { playTimedGame } = await import("./src/infinity-browser.js");
+    const pool = await infinityUI.init();
+    let running = false;
+    window.__kf.runExhibition = async options => {
+      if (running) throw Error("An exhibition is already running");
+      running = true;
+      try {
+        await optional.get(options.opponent);
+        const player = options.g2 ? "infinity_g2" : options.guide ? "infinity_guide" : "infinity";
+        await optional.get(player);
+        const guide = options.g2 ? infinityG2 : options.guide ? infinityGuide : null;
+        if (player !== "infinity" && !guide) throw Error(player + " unavailable");
+        selectEngine(true);
+        return await playTimedGame(pool, options, policyForController(options.opponent), {
+          guide,
+          open(game) {
+            handle = game.handle;
+            seatController = [game.log.opponent, game.log.opponent];
+            seatController[game.seat] = player;
+            controllerSelects.forEach((select, i) => { select.value = seatController[i]; });
+            themedPickers.forEach(syncThemedPicker);
+            syncTeamColors();
+            previousRenderState = captureRenderState(renderBuffer());
+          },
+          update(buf, game) {
+            roundFrames = game.frames;
+            currentRound = buf[9];
+            frozen = buf[14] > 0.5;
+          },
+        });
+      } finally { running = false; }
+    };
+  }
+  const boardReplay = query.get("replay");
   if (boardReplay !== null) setMode("replay");
   applyLanguage();
   requestAnimationFrame(frame);
   if (boardReplay !== null) loadBoardReplay(boardReplay);
 
-  // Enable each optional controller when its weights are ready.
-  for (const [controller, [manifest, weights]] of Object.entries(CASUAL_MODEL_ASSETS)) {
-    HybridPolicy.load(manifest, weights).then((policy) => {
-      casualPolicies.set(controller, policy);
-      document.querySelectorAll(`button[data-value="${controller}"], option[value="${controller}"]`)
-        .forEach((option) => { option.disabled = false; });
-    }).catch((error) => console.warn(`${CONTROLLER_NAMES[controller]} unavailable`, error));
+  const exhibition = query.get("exhibition");
+  if (["duel", "escape", "double", "loss", "deep", "g1-win", "g1-loss",
+    "g2-night-win", "g2-night-loss", "g1-night-loss", "g1-night-win",
+    "g2-close-loss", "g2-close-branch",
+    "plain-5800048", "plain-5800012"].includes(exhibition)) {
+    const r = await fetch(`assets/infinity/${exhibition}.json`);
+    if (r.ok) await loadReplayRecord(await r.text());
   }
 }
 

@@ -121,7 +121,7 @@ impl Event {
 
 // ---------------------------------------------------------------------- tank
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Tank {
     pub number: usize,
     pub x: f64,
@@ -404,7 +404,7 @@ fn input_strength(active: bool, amount: Option<f64>) -> f64 {
 
 // -------------------------------------------------------------------- bullet
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Bullet {
     /// Sequence number; the JS name was `"bullet" + bulletDepth`.
     pub id: u32,
@@ -427,7 +427,7 @@ pub struct Bullet {
 }
 
 impl Bullet {
-    fn new(id: u32, owner: usize, owner_tank: &Tank, scale: f64) -> Self {
+    pub(crate) fn new(id: u32, owner: usize, owner_tank: &Tank, scale: f64) -> Self {
         let rad = (owner_tank.rotation - 90.0) * DEG;
         Bullet {
             id,
@@ -941,10 +941,24 @@ pub fn tank_update(g: &mut Game, idx: usize) {
         g.ais[idx] = Some(ai);
     }
 
-    let scale = g.scale;
+    let t = advance_tank(&g.wall_grid, g.scale, g.tanks[idx]);
+    let wants_fire = t.fire;
+    let trigger_released = t.trigger_released;
+    g.tanks[idx] = t;
+
+    // Firing is edge triggered: holding the key down fires once.
+    if wants_fire && trigger_released && g.weapon_ready(idx) {
+        g.tanks[idx].trigger_released = false;
+        g.fire_weapon(idx);
+    } else if !wants_fire {
+        g.tanks[idx].trigger_released = true;
+    }
+}
+
+/// One frame of movement, before the trigger is applied. Independent of other
+/// tanks and bullets, so search can share this result across opposing moves.
+pub(crate) fn advance_tank(grid: &WallGrid, scale: f64, mut t: Tank) -> Tank {
     let sep_base = C::TANK_WALL_SEPARATION_BASE * (scale / 50.0);
-    let mut t = g.tanks[idx];
-    let grid = &g.wall_grid;
 
     // Recover shallow numerical/contact overlap as soon as the player asks to
     // move. Without this, every candidate pose starts out invalid and even a
@@ -1050,37 +1064,25 @@ pub fn tank_update(g: &mut Game, idx: usize) {
         }
     }
 
-    let wants_fire = t.fire;
-    let trigger_released = t.trigger_released;
-    g.tanks[idx] = t;
-
-    // Firing is edge triggered: holding the key down fires once.
-    if wants_fire && trigger_released && g.weapon_ready(idx) {
-        g.tanks[idx].trigger_released = false;
-        g.fire_weapon(idx);
-    } else if !wants_fire {
-        g.tanks[idx].trigger_released = true;
-    }
+    t
 }
 
-pub fn bullet_update(g: &mut Game, idx: usize) {
-    if g.frozen {
-        return;
-    }
-    let mut b = g.bullets[idx];
-
+/// Advance only the wall-dependent part. Tank hits are resolved at the final
+/// point of the frame, and a ricochet can hit its owner on this very frame.
+pub(crate) fn advance_projectile(grid: &WallGrid, b: &mut Bullet) -> u8 {
+    let mut bounces = 0;
     for _ in 0..C::BULLETHITCHECKINTERVALS {
         let prev_x = b.x;
         let prev_y = b.y;
         b.x += b.x_speed;
         b.y += b.y_speed;
-        if g.wall_hit(b.x, b.y) {
-            g.events.push(Event::Bounce(b.id));
+        if grid.hit(b.x, b.y) {
+            bounces += 1;
             b.has_bounced = true;
             // These two probes look asymmetric because they are. Reproduced as
             // written; "fixing" them changes every ricochet angle in the game.
-            let hit_on_x_invert = g.wall_hit(prev_x - b.x_speed, prev_y + b.y_speed);
-            let hit_on_y_invert = g.wall_hit(prev_x + b.x_speed, prev_y - b.y_speed);
+            let hit_on_x_invert = grid.hit(prev_x - b.x_speed, prev_y + b.y_speed);
+            let hit_on_y_invert = grid.hit(prev_x + b.x_speed, prev_y - b.y_speed);
             if hit_on_x_invert && !hit_on_y_invert {
                 b.y_speed = -b.y_speed;
             } else if hit_on_y_invert && !hit_on_x_invert {
@@ -1092,6 +1094,18 @@ pub fn bullet_update(g: &mut Game, idx: usize) {
             b.x = prev_x + b.x_speed;
             b.y = prev_y + b.y_speed;
         }
+    }
+
+    bounces
+}
+
+pub fn bullet_update(g: &mut Game, idx: usize) {
+    if g.frozen {
+        return;
+    }
+    let mut b = g.bullets[idx];
+    for _ in 0..advance_projectile(&g.wall_grid, &mut b) {
+        g.events.push(Event::Bounce(b.id));
     }
 
     // One hit test per frame, after all substeps. The tank that fired is exempt

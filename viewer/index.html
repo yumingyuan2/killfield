@@ -85,6 +85,35 @@
     <p id="replay-message" class="replay-message" role="status"></p>
   </section>
 
+  <section id="infinity-controls" hidden aria-label="Infinity">
+    <div class="infinity-bar">
+      <div class="infinity-runtime">
+        <svg width="24" height="16" viewBox="0 0 24 16" fill="none" aria-hidden="true"><path d="M12 8C9.5 4.7 8 3 5.5 3a5 5 0 0 0 0 10C10 13 14 3 18.5 3a5 5 0 0 1 0 10c-2.5 0-4-1.7-6.5-5Z" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/></svg>
+        <select id="infinity-engine" aria-label="Infinity engine">
+          <option value="web">Browser</option>
+          <option value="native" disabled>Native</option>
+        </select>
+        <span id="infinity-engine-label" hidden></span>
+      </div>
+      <button id="infinity-vision" type="button" aria-pressed="false" aria-controls="infinity-layers" aria-keyshortcuts="T">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><circle cx="8" cy="8" r="5"/><path d="M8 1v4m0 6v4M1 8h4m6 0h4"/></svg>
+        <span>Tactical view</span>
+      </button>
+      <button id="infinity-step" type="button" aria-keyshortcuts=".">Step</button>
+      <button id="infinity-update" type="button" hidden></button>
+      <output id="infinity-telemetry" aria-live="off"></output>
+    </div>
+    <div class="infinity-key" id="infinity-layers" hidden>
+      <label><input type="checkbox" checked id="infinity-route"><span>Route</span></label>
+      <label><input type="checkbox" checked id="infinity-enemy"><span>Opponent</span></label>
+      <label><input type="checkbox" checked id="infinity-shots"><span>Bullets</span></label>
+      <label><input type="checkbox" checked id="infinity-risk"><span>Danger</span></label>
+      <select id="infinity-focus" hidden aria-label="Inspect seat">
+        <option value="0">Left</option><option value="1">Right</option>
+      </select>
+    </div>
+  </section>
+
   <section class="stage" id="stage">
     <div class="stage-overlay">
       <div class="scoreboard">

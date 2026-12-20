@@ -3,6 +3,18 @@ name = "kf_engine"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+# The casual planner has a separate WASM artifact. Ranked replays pin the
+# original module byte-for-byte, including its export table.
+infinity = []
+infinity_g2 = ["infinity"]
+infinity_g3 = ["infinity_g2"]
+
+[[bin]]
+name = "infinity"
+path = "src/bin/infinity.rs"
+required-features = ["infinity"]
+
 [lib]
 name = "kf_engine"
 crate-type = ["rlib", "cdylib"]

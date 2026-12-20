@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { deflateRawSync } from "node:zlib";
@@ -31,7 +32,9 @@ assert.ok(session.frames.length > 0 && session.frames.length <= LIMITS.maxFrames
 assert.equal(fixture.delayFrames, 0);
 
 const workdir = fs.mkdtempSync(path.join(os.tmpdir(), "kf-submission-"));
-const verifier = new URL("../../tools/verify_replay.mjs", import.meta.url).pathname;
+const verifier = fileURLToPath(new URL("../../tools/verify_replay.mjs", import.meta.url));
+// Allow slower machines to replay all 12k frames without weakening the audit.
+const verifierTimeout = Number(process.env.KF_TEST_TIMEOUT_MS) || 60_000;
 // A scratch board, never the real viewer/leaderboard.json. Running the suite
 // with --write must not depend on, or mutate, production state — the same
 // entry accepted twice across two independent test runs has to be accepted
@@ -74,11 +77,11 @@ function runVerifier(body, {
       // A genuine replay of the ~12k-frame fixture takes several seconds; this
       // is a backstop against an actual hang (e.g. a malformed record that
       // stalls the engine), not a performance budget.
-      timeout: 60_000,
+      timeout: verifierTimeout,
     });
   } catch (error) {
     if (error.signal === "SIGTERM" || error.code === "ETIMEDOUT") {
-      throw new Error(`verifier hung (>60s) on: ${body.slice(0, 200)}`);
+      throw new Error(`verifier hung (>${verifierTimeout}ms) on: ${body.slice(0, 200)}`);
     }
     // A rejection exits non-zero; the verdict file still holds the reason.
   }

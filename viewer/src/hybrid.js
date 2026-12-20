@@ -191,6 +191,9 @@ export class HybridPolicy {
         this.tensor("derived_up.bias"), 256);
       for (let i = 0; i < 256; i += 1) features[i] += delta[i];
     }
+    // Optional value head (critic) weights, added by Infinity's supervised
+    // value experiment. It is not part of the browser actor manifests.
+    this.lastFeatures = features;
     const logits = dense(features, this.tensor("actor.weight"), this.tensor("actor.bias"), 18);
 
     const gated = this.manifest.gated || { dodge: false, ammo: false };
@@ -239,5 +242,22 @@ export class HybridPolicy {
     let best = 0;
     for (let i = 1; i < logits.length; i += 1) if (logits[i] > logits[best]) best = i;
     return best;
+  }
+
+  /** Load a 256-float critic head (trained separately on self-play outcomes). */
+  setCritic(weight, bias) {
+    this.criticWeight = weight;
+    this.criticBias = bias;
+    return this;
+  }
+
+  /** Value of a position from its 1028-float observation (same trunk as logits). */
+  value(observation, mask, dodge) {
+    if (!this.criticWeight) throw new Error("critic head not set");
+    this.logits(observation, mask, dodge);
+    const f = this.lastFeatures;
+    let s = this.criticBias;
+    for (let i = 0; i < 256; i += 1) s += this.criticWeight[i] * f[i];
+    return s;
   }
 }

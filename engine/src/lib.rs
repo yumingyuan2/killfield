@@ -14,6 +14,8 @@ pub mod field;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod ffi;
 pub mod game;
+#[cfg(feature = "infinity")]
+pub mod infinity;
 pub mod laika;
 pub mod maze;
 pub mod obs;

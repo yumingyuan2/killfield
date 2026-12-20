@@ -76,6 +76,8 @@ pub const HEADER_SLOTS: usize = 18;
 pub const PAINT_SLOTS: usize = 12 * 10;
 
 pub struct Handle {
+    #[cfg(feature = "infinity")]
+    infinity: crate::infinity::Observer,
     game: Game,
     agents: Vec<Option<KillFieldAgent>>,
     agent_enabled: Vec<bool>,
@@ -162,6 +164,8 @@ pub extern "C" fn kf_new(seed: u32, laika_mask: u32) -> *mut Handle {
     let hybrid_prev_pose = tank_poses(&game);
     let hybrid_boxes = inflated_boxes(&game);
     let mut h = Box::new(Handle {
+        #[cfg(feature = "infinity")]
+        infinity: crate::infinity::Observer::default(),
         game,
         agents: vec![None, None],
         agent_enabled: vec![true, true],
@@ -196,6 +200,42 @@ pub unsafe extern "C" fn kf_free(h: *mut Handle) {
     if !h.is_null() {
         drop(Box::from_raw(h));
     }
+}
+
+/// Deep-copy a live handle so a search can step an independent game.
+/// Engine-side agents are intentionally not cloned (search states do not use
+/// them); everything needed by `kf_step` and `kf_hybrid_observation` is copied.
+/// # Safety
+/// `h` must come from `kf_new` or a previous `kf_clone`. Free the result with `kf_free`.
+#[cfg(feature = "infinity")]
+#[no_mangle]
+pub unsafe extern "C" fn kf_clone(h: *const Handle) -> *mut Handle {
+    let src = &*h;
+    Box::into_raw(Box::new(Handle {
+        infinity: src.infinity.clone(),
+        game: src.game.clone(),
+        agents: (0..src.agents.len()).map(|_| None).collect(),
+        agent_enabled: vec![false; src.agent_enabled.len()],
+        agent_delay: src.agent_delay.clone(),
+        agent_queue: src.agent_queue.clone(),
+        render: src.render.clone(),
+        last_winner: src.last_winner,
+        reward: RewardTracker::new(0),
+        paint_profile: src.paint_profile,
+        paint_step: src.paint_step,
+        paint_cumulative: src.paint_cumulative,
+        paint_round_total: src.paint_round_total,
+        paint_match_total: src.paint_match_total,
+        semantic_state: src.semantic_state.clone(),
+        semantic: src.semantic.clone(),
+        semantic_buffer: src.semantic_buffer.clone(),
+        hybrid_obs: std::array::from_fn(|_| DuelObservation::default()),
+        hybrid_history: src.hybrid_history,
+        hybrid_prev_pose: src.hybrid_prev_pose,
+        hybrid_boxes: src.hybrid_boxes.clone(),
+        hybrid_buffer: src.hybrid_buffer.clone(),
+        hybrid_dodge: src.hybrid_dodge,
+    }))
 }
 
 /// Attach a search agent to `tank`. `opp_l1` picks the honest opponent model
@@ -747,6 +787,45 @@ pub extern "C" fn kf_hybrid_schema_version() -> u32 {
 #[no_mangle]
 pub extern "C" fn kf_hybrid_action_count() -> u32 {
     DUEL_ACTIONS as u32
+}
+
+/// Export one seat's public position before any actions are applied.
+/// # Safety
+/// Pass a live handle. Copy out of WASM memory before the next frame.
+#[cfg(feature = "infinity")]
+#[no_mangle]
+pub unsafe extern "C" fn kf_infinity_view(h: *mut Handle, seat: u32, adaptive: u32) -> *const f64 {
+    let h = &mut *h;
+    h.infinity.read(&h.game, seat.min(1) as usize, adaptive != 0).as_ptr()
+}
+
+/// # Safety
+/// Pass a live handle on which kf_infinity_view was called.
+#[cfg(feature = "infinity")]
+#[no_mangle]
+pub unsafe extern "C" fn kf_infinity_view_len(h: *mut Handle) -> u32 {
+    (*h).infinity.view.len() as u32
+}
+
+/// Post-step diagnostics only. Bit (2 * owner + victim) denotes a hit.
+/// # Safety
+/// Pass a live game handle.
+#[cfg(feature = "infinity")]
+#[no_mangle]
+pub unsafe extern "C" fn kf_infinity_hits(h: *mut Handle) -> u32 {
+    let game = &(*h).game;
+    game.hit_records.iter().fold(0, |v, r| v | (1 << (2 * r.owner + r.victim)))
+}
+
+/// Count actual shots (including an internally driven Laika seat). Diagnostics
+/// only, sampled after the step, never part of a planner request.
+/// # Safety
+/// Pass a live game handle.
+#[cfg(feature = "infinity")]
+#[no_mangle]
+pub unsafe extern "C" fn kf_infinity_shots(h: *mut Handle, seat: u32) -> u32 {
+    let game = &(*h).game;
+    game.round_shots_fired[seat.min(1) as usize] as u32
 }
 
 #[cfg(test)]
