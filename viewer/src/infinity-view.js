@@ -215,6 +215,7 @@ export class InfinityUI {
   attach(seats, mode, onReady, guides=[]) {
     if (!seats.length) return;
     this.seats=seats;
+    this.appliedActions={};
     this.focus.hidden=seats.length<2;
     this.focus.value=String(seats[0]);
     this.active=true;
@@ -266,6 +267,7 @@ export class InfinityUI {
       c.queue.push(choice.action);
       const action=c.queue.length>delay?c.queue.shift():8;
       this.was.kf_set_hybrid_action(h,c.seat,action);
+      this.appliedActions[c.seat]=action;
       c.last={...diagnostic(choice.record,choice.nodes,choice.ms,choice.fallback),
         trace:choice.trace,board:c.board,guide:choice.guide};
       if (c.seat===Number(this.focus.value)) {

@@ -9,13 +9,17 @@ export async function readModelBytes(url, { signal, onProgress } = {}) {
   const href = typeof url === "string" ? url : url.href;
   let manifest = null;
   let probeError = null;
-  try {
-    const r = await fetch(href + ".chunks.json", { signal, cache: "no-store" });
-    if (r.ok) manifest = await r.json();
-    else if (r.status !== 404) probeError = new Error("chunk manifest: HTTP " + r.status);
-  } catch (error) {
-    if (error?.name === "AbortError") throw error;
-    probeError = error;
+  // Only these three weights are chunked. Avoid a noisy 404 probe for every
+  // other weight (r21 etc. are still ordinary files).
+  if (/\/assets\/(?:t10|t08r2|t05)\/kfnet\.bin(?:[?#]|$)/.test(href)) {
+    try {
+      const r = await fetch(href + ".chunks.json", { signal, cache: "no-store" });
+      if (r.ok) manifest = await r.json();
+      else if (r.status !== 404) probeError = new Error("chunk manifest: HTTP " + r.status);
+    } catch (error) {
+      if (error?.name === "AbortError") throw error;
+      probeError = error;
+    }
   }
   if (manifest) {
     if (!Array.isArray(manifest.parts) || manifest.parts.length < 1 ||

@@ -34,6 +34,10 @@ import { SoundEffects } from "./src/audio.js";
 import { Rng } from "./src/rng.js";
 import { interpolatePredictedPose, simulationBudget } from "./src/low-latency.js";
 import { HybridPolicy } from "./src/hybrid.js?v=3493a5d9";
+import * as TAS from "./tas/src/controllers.js";
+import { StatefulControllers as TasStatefulControllers } from "./tas/src/stateful-controllers.js";
+import { FableControllers as TasFableControllers } from "./tas/src/fable.js";
+import { attachV7 } from "./tas/src/v7.js";
 import {
   HUMAN_SEAT, LIMITS, MIN_SUBMITTABLE_WINS, NO_ACTION, summariseResults,
 } from "./src/replay.js?v=replay-player";
@@ -48,6 +52,7 @@ import {
   OpponentDriver,
   RANKED_DELAY_FRAMES,
   RANKED_OPENING_DELAY_SECONDS,
+  readObservation,
   SessionRecorder,
 } from "./src/ranked.js?v=replay-fast-seek";
 import {
@@ -111,6 +116,23 @@ const CASUAL_MODEL_ASSETS = {
   // Experimental PPO league checkpoint, exported from outputs/challenge/kata-run2.
   challenge_u38: ["assets/challenge_u38.json", "assets/challenge_u38.bin"],
 };
+// Models present in the vendored Killfield TAS app but not in the old local
+// roster. [ourId, TAS-controller-id]. We keep our own `hybrid` id (the older
+// Hybrid checkpoint); TAS's upgraded Hybrid is exposed as hybrid_tas.
+// anchor3/hybridnight2 are the same checkpoints as our anchor_v3/hybrid_night2
+// and killfield/laika are the shared built-ins, so they are not duplicated.
+const TAS_EXTRA_MODELS = [
+  ["t10", "t10"], ["t08r2", "t08r2"], ["t05", "t05"], ["r21", "r21"],
+  ["v71", "v71"], ["neon3", "neon3"], ["neon3agg", "neon3agg"], ["neon2", "neon2"],
+  ["prism2", "prism2"], ["neon15", "neon15"], ["neon1", "neon1"], ["fable", "fable"],
+  ["anchor2", "anchor2"], ["hybrid_src", "hybrid_src"], ["hybridnight", "hybridnight"],
+  ["anchor", "anchor"], ["hybrid_tas", "hybrid"],
+];
+for (const [id, source] of TAS_EXTRA_MODELS) {
+  const spec = TAS.controllerSpec(source);
+  if (!spec) throw Error("Missing TAS controller " + source);
+  CONTROLLER_NAMES[id] = id === "hybrid_tas" ? "Hybrid (TAS)" : spec.name;
+}
 
 function isInfinity(controller) {
   return controller === "infinity" || controller === "infinity_guide" || controller === "infinity_g2";
@@ -405,6 +427,19 @@ let rankedEngine, infinityEngine, infinityUI, infinityGuide, infinityG2;
 let pendingPolicies = null;
 let hybridPolicy = null;
 const casualPolicies = new Map();
+let tasPolicies = null;
+let tasFable = null;
+let infinityModule = null;
+let currentMatchSeed = 0;
+let v7Runtime = null;
+let v7Handle = 0;
+let v7Seats = [];
+let frameActions = [8, 8];
+const tasStateful = new TasStatefulControllers(
+  controller => tasPolicies?.get(controller),
+  () => renderBuffer(),
+  () => ({ seed: currentMatchSeed, heads: false }),
+);
 let scratchPtr = null;
 let openingDelaySeconds = DEFAULT_OPENING_DELAY_SECONDS;
 try {
@@ -1042,7 +1077,9 @@ function controllerForSeat(seat) {
 }
 
 function policyForController(controller) {
-  return controller === "hybrid" ? hybridPolicy : casualPolicies.get(controller) ?? null;
+  if (controller === "hybrid") return hybridPolicy;
+  if (casualPolicies.has(controller)) return casualPolicies.get(controller) ?? null;
+  return tasPolicies?.get(controller) ?? null;
 }
 
 function activeTankColors() {
@@ -1549,7 +1586,13 @@ function newGame({ ranked: startRanked = false } = {}) {
   closeRankedSession();
   const seed = (Math.random() * 0xffffffff) >>> 0;
   const controllers = mode === "play" ? [playOpponentSelect.value, "human"] : controllerSelects.map(s => s.value);
+  currentMatchSeed = seed;
+  if (v7Handle) v7Runtime?.engine.kf_free(v7Handle);
+  v7Handle = 0;
+  v7Seats = [];
   selectEngine(controllers.some(isInfinity));
+  tasStateful.reset(controllers);
+  tasFable?.reset();
 
   syncPlayOpponentControls();
   opponentDriver = null;
@@ -1577,6 +1620,15 @@ function newGame({ ranked: startRanked = false } = {}) {
     seatController.forEach((c, i) => { if (c === "laika") laikaMask |= (1 << i); });
     handle = wasm.kf_new(seed, laikaMask);
     hybridSeats = [];
+    // V7.1's planner is not in our Infinity engine. Run it on its own engine
+    // in lockstep (same seed/actions) and feed its chosen action to this game.
+    if (seatController.includes("v71") && v7Runtime) {
+      v7Handle = v7Runtime.engine.kf_new(seed, laikaMask);
+      for (const [seat, controller] of seatController.entries()) if (controller === "v71") {
+        attachV7(v7Runtime.engine, v7Handle, seat, v7Runtime.weights, seed);
+        v7Seats.push(seat);
+      }
+    }
     seatController.forEach((c, i) => {
       if (c === "killfield") {
         // Only Laika's script is worth simulating exactly; a Hybrid or
@@ -1981,7 +2033,25 @@ function updateScoreboard() {
  * from the policy.
  */
 function planPolicies() {
-  return hybridSeats.map(seat => [seat, policyAction(wasm, handle, seat, policyForController(seatController[seat]))]);
+  return hybridSeats.map(seat => [seat, tasPolicyAction(wasm, handle, seat, seatController[seat])]);
+}
+
+// TAS models: stateful observers (T0.5/T0.8r2/T1.0/R2.1/Prism2/Neon) need a
+// per-seat instance and the current render buffer; Fable additionally runs
+// its vendored look-ahead brain. Everything else is a normal HybridPolicy.
+function tasPolicyAction(engine, h, seat, controller) {
+  if (TAS.isStatefulController(controller)) {
+    const info = readObservation(engine, h, seat);
+    return tasStateful.act(seat, controller, info.observation, info.mask, info.dodge);
+  }
+  if (controller === "fable") {
+    const policy = policyForController(controller);
+    const info = readObservation(engine, h, seat);
+    tasFable ??= new TasFableControllers(infinityModule);
+    return tasFable.choose(engine, h, seat, policy.logits(info.observation, info.mask, info.dodge),
+      seatController[1 - seat]);
+  }
+  return policyAction(engine, h, seat, policyForController(controller));
 }
 
 function driveHybridSeats() {
@@ -1990,7 +2060,11 @@ function driveHybridSeats() {
     if (decision) opponentDriver.apply(wasm, handle, decision.action);
     return decision;
   }
-  for (const [seat, action] of pendingPolicies ?? planPolicies()) wasm.kf_set_hybrid_action(handle, seat, action);
+  for (const [seat, action] of pendingPolicies ?? planPolicies()) {
+    wasm.kf_set_hybrid_action(handle, seat, action);
+    tasStateful.applied(seat, action);
+    frameActions[seat] = action;
+  }
   pendingPolicies = null;
   return null;
 }
@@ -2044,12 +2118,30 @@ function tick() {
       previousRenderState.tanks[human].rotation = applied.snappedRotation;
     }
   }
+  if (v7Seats.length && v7Handle) v7Runtime.engine.kf_plan_vectors(v7Handle);
+  const v7Planned = v7Seats.length
+    ? v7Seats.map(seat => [seat, v7Runtime.engine.kf_planned_action(v7Handle, seat)]) : [];
+  frameActions = [8, 8];
   const decision = driveHybridSeats();
-  if (infinityUI.active) infinityUI.apply(handle, opponentDriver?.delayFrames, opponentDriver?.pause);
+  for (const [seat, action] of v7Planned) if (Number.isInteger(action) && action >= 0) {
+    wasm.kf_set_hybrid_action(handle, seat, action);
+    frameActions[seat] = action;
+  }
+  if (infinityUI.active) {
+    infinityUI.apply(handle, opponentDriver?.delayFrames, opponentDriver?.pause);
+    for (const c of infinityUI.controllers) if (Number.isInteger(infinityUI.appliedActions[c.seat]))
+      frameActions[c.seat] = infinityUI.appliedActions[c.seat];
+  }
   if (ranked && humanInput) {
     ranked.recorder.frame(humanInput, decision ? decision.action : null);
   }
   roundFrames += 1;
+  if (v7Seats.length && v7Handle) {
+    // Mirror every other seat's real action into V7's own engine, then step it.
+    for (let seat = 0; seat < 2; seat++) if (!v7Seats.includes(seat))
+      v7Runtime.engine.kf_set_hybrid_action(v7Handle, seat, frameActions[seat]);
+    v7Runtime.engine.kf_step(v7Handle);
+  }
   const flags = wasm.kf_step(handle);
   if (opponentDriver) opponentDriver.afterStep(wasm, handle, flags);
   playSoundsForFlags(flags);
@@ -2300,6 +2392,7 @@ async function boot() {
   const wasmResult = await WebAssembly.instantiate(wasmBytes, {});
   wasm = rankedEngine = wasmResult.instance.exports;
   infinityEngine = module ? new WebAssembly.Instance(module, {}).exports : null;
+  infinityModule = module;
   infinityUI = new InfinityUI(module, infinityEngine, {
     restart: () => newGame(), step: singleStep, refresh: () => infinityUI.refresh(handle),
     adaptive: query.get("fixed") !== "1",
@@ -2315,6 +2408,8 @@ async function boot() {
   registerInfinity(selects, false, "infinity_guide", CONTROLLER_NAMES.infinity_guide);
   registerInfinity(selects, false, "infinity_g2", CONTROLLER_NAMES.infinity_g2);
   registerCasualController(selects, "challenge_u38", "KataRun2 u38");
+  if (!pure) for (const [id] of TAS_EXTRA_MODELS)
+    registerCasualController(controllerSelects, id, CONTROLLER_NAMES[id]);
   if (!hybrid) {
     document.querySelectorAll('button[data-value="hybrid"], option[value="hybrid"]')
       .forEach(option => { option.disabled = true; });
@@ -2341,7 +2436,38 @@ async function boot() {
         .forEach(option => { option.disabled = false; });
     }).catch(error => console.warn(`${CONTROLLER_NAMES[controller]} unavailable`, error)));
   }
+  // Extra models from the vendored Killfield TAS app, now usable in this same
+  // watch select and against Infinity. Loaded in the background during boot.
+  let tasLoad = Promise.resolve();
+  if (!pure) tasLoad = (async () => {
+    // The TAS controller manifests use document-relative asset paths that
+    // assume the TAS app is at the site root. We are serving it at /tas/, so
+    // resolve its HybridPolicy manifests/weights from there (its observer
+    // assetUrls already use import.meta.url).
+    for (const spec of TAS.AI_CONTROLLERS) {
+      if (spec.manifest?.startsWith("assets/")) spec.manifest = "tas/" + spec.manifest;
+      if (spec.weights?.startsWith("assets/")) spec.weights = "tas/" + spec.weights;
+    }
+    tasPolicies = await TAS.loadCorePolicies(undefined, undefined, []);
+    await Promise.all(TAS_EXTRA_MODELS.filter(([id]) => id !== "v71").map(async ([id, source]) => {
+      try {
+        const policy = await TAS.ensurePolicyLoaded(tasPolicies, source);
+        if (!policy) return;
+        if (id !== source) tasPolicies.set(id, policy);
+        document.querySelectorAll(`button[data-value="${id}"], option[value="${id}"]`)
+          .forEach(option => { option.disabled = false; });
+      } catch (error) { console.warn(`${CONTROLLER_NAMES[id]} unavailable`, error); }
+    }));
+    // V7.1 runs its planner on its own engine. We drive it in lockstep with the
+    // current game (same seed + actions), so it can fight Infinity too.
+    try {
+      v7Runtime = await TAS.loadV7Runtime();
+      document.querySelectorAll('button[data-value="v71"], option[value="v71"]')
+        .forEach(option => { option.disabled = false; });
+    } catch (error) { console.warn("V7.1 unavailable", error); }
+  })();
   await Promise.all(requested.map(name => optional.get(name)));
+  await tasLoad;
   selects.forEach((s, i) => {
     if ([...s.options].some(o => o.value === requested[i] && !o.disabled)) s.value = requested[i];
   });
@@ -2542,6 +2668,7 @@ async function boot() {
     get policy() { return hybridPolicy; },
     get ranked() { return ranked ?? rankedResult; },
     get infinity() { return infinityUI; },
+    get v7() { return v7Runtime ? { engine: v7Runtime.engine, handle: v7Handle, seats: v7Seats } : null; },
   };
 
   setMode(query.has("opponent") ? "play" : "watch");
